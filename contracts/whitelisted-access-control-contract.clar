@@ -7,6 +7,7 @@
 (define-constant err-unauthorized (err u104))
 (define-constant err-invalid-principal (err u105))
 (define-constant err-self-removal (err u106))
+(define-constant err-access-expired (err u107))
 
 (define-data-var contract-active bool true)
 (define-data-var total-whitelisted uint u0)
@@ -16,12 +17,19 @@
 (define-map user-deposits principal uint)
 (define-map access-permissions principal (list 10 (string-ascii 50)))
 (define-map user-activity principal uint)
+(define-map access-expiry principal uint)
 
 (define-private (is-owner)
     (is-eq tx-sender contract-owner))
 
+(define-private (is-access-expired (user principal))
+    (let ((expiry (default-to u0 (map-get? access-expiry user))))
+        (and (> expiry u0) (<= expiry stacks-block-height))))
+
 (define-read-only (is-whitelisted (user principal))
-    (default-to false (map-get? whitelist user)))
+    (and 
+        (default-to false (map-get? whitelist user))
+        (not (is-access-expired user))))
 
 (define-read-only (get-contract-owner)
     contract-owner)
@@ -44,6 +52,12 @@
 (define-read-only (get-user-activity (user principal))
     (default-to u0 (map-get? user-activity user)))
 
+(define-read-only (get-user-expiry (user principal))
+    (default-to u0 (map-get? access-expiry user)))
+
+(define-read-only (is-access-active (user principal))
+    (and (is-whitelisted user) (not (is-access-expired user))))
+
 (define-public (add-to-whitelist (user principal))
     (begin
         (asserts! (is-owner) err-owner-only)
@@ -62,6 +76,7 @@
         (asserts! (not (is-eq user contract-owner)) err-self-removal)
         (map-delete whitelist user)
         (map-delete access-permissions user)
+        (map-delete access-expiry user)
         (var-set total-whitelisted (- (var-get total-whitelisted) u1))
         (print {event: "user-removed", user: user, timestamp: stacks-block-height})
         (ok true)))
@@ -156,6 +171,7 @@
             (begin
                 (map-delete whitelist user)
                 (map-delete access-permissions user)
+                (map-delete access-expiry user)
                 (var-set total-whitelisted (- (var-get total-whitelisted) u1))
                 true)
             false)))
@@ -190,6 +206,79 @@
         (var-set total-whitelisted (+ (var-get total-whitelisted) u1))
         (print {event: "owner-self-whitelisted", owner: tx-sender})
         (ok true)))
+
+(define-public (grant-temporary-access (user principal) (duration-blocks uint))
+    (begin
+        (asserts! (is-owner) err-owner-only)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (> duration-blocks u0) err-unauthorized)
+        (let ((expiry-block (+ stacks-block-height duration-blocks)))
+            (if (not (is-whitelisted user))
+                (var-set total-whitelisted (+ (var-get total-whitelisted) u1))
+                true)
+            (map-set whitelist user true)
+            (map-set access-expiry user expiry-block)
+            (print {event: "temporary-access-granted", user: user, expires-at: expiry-block, duration: duration-blocks})
+            (ok expiry-block))))
+
+(define-public (extend-access (user principal) (additional-blocks uint))
+    (begin
+        (asserts! (is-owner) err-owner-only)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (is-whitelisted user) err-not-whitelisted)
+        (asserts! (> additional-blocks u0) err-unauthorized)
+        (let ((current-expiry (get-user-expiry user))
+              (new-expiry (if (> current-expiry u0)
+                            (+ current-expiry additional-blocks)
+                            (+ stacks-block-height additional-blocks))))
+            (map-set access-expiry user new-expiry)
+            (print {event: "access-extended", user: user, new-expiry: new-expiry, extension: additional-blocks})
+            (ok new-expiry))))
+
+(define-public (grant-permanent-access (user principal))
+    (begin
+        (asserts! (is-owner) err-owner-only)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (if (not (is-whitelisted user))
+            (var-set total-whitelisted (+ (var-get total-whitelisted) u1))
+            true)
+        (map-set whitelist user true)
+        (map-delete access-expiry user)
+        (print {event: "permanent-access-granted", user: user})
+        (ok true)))
+
+(define-public (revoke-expired-access (user principal))
+    (begin
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (is-access-expired user) err-unauthorized)
+        (map-delete whitelist user)
+        (map-delete access-permissions user)
+        (map-delete access-expiry user)
+        (var-set total-whitelisted (- (var-get total-whitelisted) u1))
+        (print {event: "expired-access-revoked", user: user, timestamp: stacks-block-height})
+        (ok true)))
+
+(define-public (bulk-revoke-expired)
+    (begin
+        (asserts! (is-owner) err-owner-only)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (print {event: "bulk-expired-cleanup-initiated", timestamp: stacks-block-height})
+        (ok true)))
+
+(define-read-only (get-access-details (user principal))
+    (ok {
+        whitelisted: (default-to false (map-get? whitelist user)),
+        expires-at: (get-user-expiry user),
+        is-expired: (is-access-expired user),
+        is-active: (is-whitelisted user),
+        current-block: stacks-block-height
+    }))
+
+(define-read-only (get-remaining-blocks (user principal))
+    (let ((expiry (get-user-expiry user)))
+        (if (and (> expiry u0) (> expiry stacks-block-height))
+            (ok (- expiry stacks-block-height))
+            (ok u0))))
 
 (map-set whitelist contract-owner true)
 (var-set total-whitelisted u1)
