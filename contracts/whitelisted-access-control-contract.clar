@@ -8,16 +8,21 @@
 (define-constant err-invalid-principal (err u105))
 (define-constant err-self-removal (err u106))
 (define-constant err-access-expired (err u107))
+(define-constant err-rate-limit-exceeded (err u108))
 
 (define-data-var contract-active bool true)
 (define-data-var total-whitelisted uint u0)
 (define-data-var total-deposits uint u0)
+(define-data-var default-rate-limit uint u10)
+(define-data-var rate-limit-window uint u144)
 
 (define-map whitelist principal bool)
 (define-map user-deposits principal uint)
 (define-map access-permissions principal (list 10 (string-ascii 50)))
 (define-map user-activity principal uint)
 (define-map access-expiry principal uint)
+(define-map user-rate-limits principal uint)
+(define-map action-counts principal {count: uint, window-start: uint})
 
 (define-private (is-owner)
     (is-eq tx-sender contract-owner))
@@ -57,6 +62,18 @@
 
 (define-read-only (is-access-active (user principal))
     (and (is-whitelisted user) (not (is-access-expired user))))
+
+(define-read-only (get-user-rate-limit (user principal))
+    (default-to (var-get default-rate-limit) (map-get? user-rate-limits user)))
+
+(define-read-only (get-action-count (user principal))
+    (default-to {count: u0, window-start: u0} (map-get? action-counts user)))
+
+(define-read-only (get-rate-limit-window)
+    (var-get rate-limit-window))
+
+(define-read-only (get-default-rate-limit)
+    (var-get default-rate-limit))
 
 (define-public (add-to-whitelist (user principal))
     (begin
@@ -131,6 +148,8 @@
     (begin
         (asserts! (var-get contract-active) err-unauthorized)
         (asserts! (is-whitelisted tx-sender) err-not-whitelisted)
+        (asserts! (is-within-rate-limit tx-sender) err-rate-limit-exceeded)
+        (record-action tx-sender)
         (increment-user-activity tx-sender)
         (print {event: "protected-action-executed", user: tx-sender, action: action, timestamp: stacks-block-height})
         (ok action)))
@@ -179,6 +198,25 @@
 (define-private (increment-user-activity (user principal))
     (let ((current-activity (get-user-activity user)))
         (map-set user-activity user (+ current-activity u1))))
+
+(define-private (is-within-rate-limit (user principal))
+    (let ((action-data (get-action-count user))
+          (user-limit (get-user-rate-limit user))
+          (window-size (var-get rate-limit-window))
+          (current-count (get count action-data))
+          (window-start (get window-start action-data)))
+        (if (>= (- stacks-block-height window-start) window-size)
+            true
+            (< current-count user-limit))))
+
+(define-private (record-action (user principal))
+    (let ((action-data (get-action-count user))
+          (window-size (var-get rate-limit-window))
+          (current-count (get count action-data))
+          (window-start (get window-start action-data)))
+        (if (>= (- stacks-block-height window-start) window-size)
+            (map-set action-counts user {count: u1, window-start: stacks-block-height})
+            (map-set action-counts user {count: (+ current-count u1), window-start: window-start}))))
 
 (define-public (get-contract-stats)
     (ok {
@@ -279,6 +317,97 @@
         (if (and (> expiry u0) (> expiry stacks-block-height))
             (ok (- expiry stacks-block-height))
             (ok u0))))
+
+(define-public (set-user-rate-limit (user principal) (limit uint))
+    (begin
+        (asserts! (is-owner) err-owner-only)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (is-whitelisted user) err-not-whitelisted)
+        (asserts! (> limit u0) err-unauthorized)
+        (map-set user-rate-limits user limit)
+        (print {event: "rate-limit-updated", user: user, new-limit: limit})
+        (ok limit)))
+
+(define-public (set-default-rate-limit (limit uint))
+    (begin
+        (asserts! (is-owner) err-owner-only)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (> limit u0) err-unauthorized)
+        (var-set default-rate-limit limit)
+        (print {event: "default-rate-limit-updated", new-limit: limit})
+        (ok limit)))
+
+(define-public (set-rate-limit-window (blocks uint))
+    (begin
+        (asserts! (is-owner) err-owner-only)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (> blocks u0) err-unauthorized)
+        (var-set rate-limit-window blocks)
+        (print {event: "rate-limit-window-updated", new-window: blocks})
+        (ok blocks)))
+
+(define-public (reset-user-rate-limit (user principal))
+    (begin
+        (asserts! (is-owner) err-owner-only)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (map-delete action-counts user)
+        (print {event: "rate-limit-reset", user: user, timestamp: stacks-block-height})
+        (ok true)))
+
+(define-public (check-rate-limit-status (user principal))
+    (let ((action-data (get-action-count user))
+          (user-limit (get-user-rate-limit user))
+          (window-size (var-get rate-limit-window))
+          (current-count (get count action-data))
+          (window-start (get window-start action-data))
+          (blocks-passed (- stacks-block-height window-start)))
+        (ok {
+            user: user,
+            current-count: current-count,
+            limit: user-limit,
+            window-start: window-start,
+            blocks-in-window: blocks-passed,
+            window-size: window-size,
+            is-within-limit: (is-within-rate-limit user),
+            remaining-actions: (if (>= blocks-passed window-size)
+                                 user-limit
+                                 (if (>= current-count user-limit)
+                                   u0
+                                   (- user-limit current-count)))
+        })))
+
+(define-public (execute-rate-limited-deposit)
+    (let ((current-deposit (get-user-deposit tx-sender))
+          (deposit-amount u1000))
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (is-whitelisted tx-sender) err-not-whitelisted)
+        (asserts! (is-within-rate-limit tx-sender) err-rate-limit-exceeded)
+        (record-action tx-sender)
+        (map-set user-deposits tx-sender (+ current-deposit deposit-amount))
+        (var-set total-deposits (+ (var-get total-deposits) deposit-amount))
+        (increment-user-activity tx-sender)
+        (print {event: "rate-limited-deposit", user: tx-sender, amount: deposit-amount})
+        (ok deposit-amount)))
+
+(define-public (execute-rate-limited-withdrawal (amount uint))
+    (let ((current-deposit (get-user-deposit tx-sender)))
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (is-whitelisted tx-sender) err-not-whitelisted)
+        (asserts! (>= current-deposit amount) err-unauthorized)
+        (asserts! (is-within-rate-limit tx-sender) err-rate-limit-exceeded)
+        (record-action tx-sender)
+        (map-set user-deposits tx-sender (- current-deposit amount))
+        (var-set total-deposits (- (var-get total-deposits) amount))
+        (increment-user-activity tx-sender)
+        (print {event: "rate-limited-withdrawal", user: tx-sender, amount: amount})
+        (ok amount)))
+
+(define-read-only (get-rate-limit-stats)
+    (ok {
+        default-limit: (var-get default-rate-limit),
+        window-size: (var-get rate-limit-window),
+        current-block: stacks-block-height
+    }))
 
 (map-set whitelist contract-owner true)
 (var-set total-whitelisted u1)
