@@ -23,9 +23,16 @@
 (define-map access-expiry principal uint)
 (define-map user-rate-limits principal uint)
 (define-map action-counts principal {count: uint, window-start: uint})
+(define-map managers principal bool)
 
 (define-private (is-owner)
     (is-eq tx-sender contract-owner))
+
+(define-private (is-manager (user principal))
+    (default-to false (map-get? managers user)))
+
+(define-private (is-owner-or-manager)
+    (or (is-owner) (is-manager tx-sender)))
 
 (define-private (is-access-expired (user principal))
     (let ((expiry (default-to u0 (map-get? access-expiry user))))
@@ -96,6 +103,54 @@
         (map-delete access-expiry user)
         (var-set total-whitelisted (- (var-get total-whitelisted) u1))
         (print {event: "user-removed", user: user, timestamp: stacks-block-height})
+        (ok true)))
+
+(define-public (set-manager (user principal))
+    (begin
+        (asserts! (is-owner) err-owner-only)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (map-set managers user true)
+        (print {event: "manager-set", owner: tx-sender, manager: user, timestamp: stacks-block-height})
+        (ok true)))
+
+(define-public (revoke-manager (user principal))
+    (begin
+        (asserts! (is-owner) err-owner-only)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (map-delete managers user)
+        (print {event: "manager-revoked", owner: tx-sender, manager: user, timestamp: stacks-block-height})
+        (ok true)))
+
+(define-public (manager-add-to-whitelist (user principal))
+    (begin
+        (asserts! (is-owner-or-manager) err-unauthorized)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (not (is-whitelisted user)) err-already-whitelisted)
+        (map-set whitelist user true)
+        (var-set total-whitelisted (+ (var-get total-whitelisted) u1))
+        (print {event: "manager-user-whitelisted", manager: tx-sender, user: user, timestamp: stacks-block-height})
+        (ok true)))
+
+(define-public (manager-remove-from-whitelist (user principal))
+    (begin
+        (asserts! (is-owner-or-manager) err-unauthorized)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (is-whitelisted user) err-not-found)
+        (asserts! (not (is-eq user contract-owner)) err-self-removal)
+        (map-delete whitelist user)
+        (map-delete access-permissions user)
+        (map-delete access-expiry user)
+        (var-set total-whitelisted (- (var-get total-whitelisted) u1))
+        (print {event: "manager-user-removed", manager: tx-sender, user: user, timestamp: stacks-block-height})
+        (ok true)))
+
+(define-public (manager-set-user-permissions (user principal) (permissions (list 10 (string-ascii 50))))
+    (begin
+        (asserts! (is-owner-or-manager) err-unauthorized)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (is-whitelisted user) err-not-whitelisted)
+        (map-set access-permissions user permissions)
+        (print {event: "manager-permissions-updated", manager: tx-sender, user: user, permissions: permissions})
         (ok true)))
 
 (define-public (bulk-add-whitelist (users (list 20 principal)))
