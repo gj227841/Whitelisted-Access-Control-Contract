@@ -25,6 +25,11 @@
 (define-map action-counts principal {count: uint, window-start: uint})
 (define-map managers principal bool)
 
+(define-constant err-request-exists (err u109))
+(define-constant err-request-not-found (err u110))
+
+(define-data-var total-requests uint u0)
+
 (define-private (is-owner)
     (is-eq tx-sender contract-owner))
 
@@ -466,3 +471,50 @@
 
 (map-set whitelist contract-owner true)
 (var-set total-whitelisted u1)
+
+(define-map access-requests principal {reason: (string-ascii 100), timestamp: uint})
+
+(define-read-only (get-access-request (user principal))
+    (default-to {reason: "", timestamp: u0} (map-get? access-requests user)))
+
+(define-public (request-access (reason (string-ascii 100)))
+    (begin
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (not (is-whitelisted tx-sender)) err-already-whitelisted)
+        (asserts! (not (is-some (map-get? access-requests tx-sender))) err-request-exists)
+        (map-set access-requests tx-sender {reason: reason, timestamp: stacks-block-height})
+        (var-set total-requests (+ (var-get total-requests) u1))
+        (print {event: "access-requested", user: tx-sender, reason: reason, timestamp: stacks-block-height})
+        (ok true)))
+
+(define-public (cancel-access-request)
+    (begin
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (is-some (map-get? access-requests tx-sender)) err-request-not-found)
+        (map-delete access-requests tx-sender)
+        (var-set total-requests (- (var-get total-requests) u1))
+        (print {event: "access-request-cancelled", user: tx-sender, timestamp: stacks-block-height})
+        (ok true)))
+
+(define-public (manager-approve-request (user principal))
+    (begin
+        (asserts! (is-owner-or-manager) err-unauthorized)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (is-some (map-get? access-requests user)) err-request-not-found)
+        (asserts! (not (is-whitelisted user)) err-already-whitelisted)
+        (map-set whitelist user true)
+        (map-delete access-requests user)
+        (var-set total-whitelisted (+ (var-get total-whitelisted) u1))
+        (var-set total-requests (- (var-get total-requests) u1))
+        (print {event: "access-request-approved", manager: tx-sender, user: user, timestamp: stacks-block-height})
+        (ok true)))
+
+(define-public (manager-reject-request (user principal))
+    (begin
+        (asserts! (is-owner-or-manager) err-unauthorized)
+        (asserts! (var-get contract-active) err-unauthorized)
+        (asserts! (is-some (map-get? access-requests user)) err-request-not-found)
+        (map-delete access-requests user)
+        (var-set total-requests (- (var-get total-requests) u1))
+        (print {event: "access-request-rejected", manager: tx-sender, user: user, timestamp: stacks-block-height})
+        (ok true)))
